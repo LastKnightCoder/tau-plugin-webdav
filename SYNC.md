@@ -1,6 +1,6 @@
 # 同步存储插件
 
-需要 SDK 0.10.0 及以上，以及包含渲染端同步注册支持的 Tau 0.59.0 客户端构建。插件只在渲染进程执行，沿用main.js入口，不声明manifest.sync，也不提供Node后台产物。
+依赖和最低宿主版本见[兼容性说明](COMPATIBILITY.md)。插件只在渲染进程执行，沿用main.js入口，不声明manifest.sync，也不提供Node后台产物。
 
 ## 注册与职责
 
