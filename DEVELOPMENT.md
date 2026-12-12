@@ -15,7 +15,7 @@ git push origin "v$version"
 
 tag也可不带v前缀，版本必须与两个文件一致；预发布版本自动标记为Pre-release。Actions失败可重跑，已有Release会更新同名ZIP。已发布版本不要移动tag，代码修复应提高版本再发布。仓库需启用Actions并允许contents:write。Git远程统一使用SSH；该流程不自动提交插件中心审核或更新客户端固定产物。
 
-基于公开 Tau 模板，使用 SDK 0.63.0、Node.js 22及以上和pnpm 11.9.0。不依赖宿主源码或本地SDK快照。
+基于公开 Tau 模板，使用 SDK 0.77.0、Node.js 22及以上和pnpm 11.9.0。不依赖宿主源码或本地SDK快照。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -23,7 +23,7 @@ pnpm test
 pnpm build
 ```
 
-产物为dist/tau.sync-webdav-0.1.0.zip。src/index.tsx在activate中注册同步配置组件和五方法提供方；src/sync.ts通过webdav 5.10.0官方浏览器构建实现协议，main.js为唯一执行入口。
+产物为dist/tau.sync-webdav-<版本>.zip。src/index.tsx在activate中注册同步配置组件和同步提供方；src/sync.ts通过webdav 5.10.0官方浏览器构建实现协议，main.js为唯一执行入口。
 
 网络使用SDK公开getPatcher扩展绑定context.fetch。SDK完整打包进本插件，其patcher不与宿主或其他插件共享；停用回收绑定，不修改globalThis.fetch。构建保留模板external约定，不包含Node运行时入口。
 

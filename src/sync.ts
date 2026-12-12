@@ -1,6 +1,22 @@
 import { createClient, getPatcher, type WebDAVClient } from "webdav";
 import type { JsonValue, RemoteFileInfo, SyncProvider } from "@tau/plugins/sync";
 
+function deletionNames(names: readonly string[], prefix: string) {
+  if (!Array.isArray(names) || names.length > 256 || new Set(names).size !== names.length)
+    throw new Error("REPLICA_DELETE_INVALID");
+  for (const name of prefix ? [prefix, ...names] : names) {
+    if (
+      typeof name !== "string" ||
+      !name ||
+      name.length > 4096 ||
+      /[\\:%?#\u0000-\u001f\u007f]/.test(name) ||
+      name.split("/").some(part => !part || part === "." || part === "..")
+    )
+      throw new Error("REPLICA_DELETE_INVALID");
+  }
+  return [...names];
+}
+
 interface Config {
   url: string;
   username: string;
@@ -16,7 +32,11 @@ export function bindWebDavTransport(fetch: typeof globalThis.fetch) {
     if (!activeFetch) throw new Error("WebDAV插件已停用");
     const response = await activeFetch(input as RequestInfo, init as RequestInit);
     const method = String((init as RequestInit | undefined)?.method ?? "GET").toUpperCase();
-    if (response.status >= 400 || ["PUT", "MKCOL"].includes(method))
+    if (method === "DELETE" && response.status === 207) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error("REPLICA_DELETE_UNCONFIRMED");
+    }
+    if (response.status >= 400 || ["PUT", "MKCOL", "DELETE"].includes(method))
       await response.body?.cancel().catch(() => undefined);
     return response;
   });
@@ -94,6 +114,38 @@ class WebDavSyncProvider implements SyncProvider {
     }
   }
 
+  private async stat(path: string) {
+    const result = await this.client.stat(path);
+    return "data" in result ? result.data : result;
+  }
+  private async remove(name: string) {
+    const path = this.path(name);
+    try {
+      // WebDAV DELETE 对集合会递归生效，只允许目标为文件。
+      const entry = await this.stat(path);
+      if (entry.type !== "file") throw new Error("REPLICA_DELETE_INVALID");
+      await this.client.deleteFile(path);
+    } catch (error) {
+      const status = error && typeof error === "object" ? Reflect.get(error, "status") : undefined;
+      if (status === 404) return;
+      if (status === 403 || status === 405) throw new Error("REPLICA_DELETE_FORBIDDEN");
+      throw error;
+    }
+  }
+  async deleteObjects(names: readonly string[]) {
+    const deleted = deletionNames(names, this.prefix);
+    for (let offset = 0; offset < deleted.length; offset += 4) {
+      const batch = await Promise.allSettled(
+        deleted.slice(offset, offset + 4).map(name => this.remove(name))
+      );
+      const errors = batch.filter(result => result.status === "rejected");
+      if (errors.length)
+        throw (
+          errors.find(item => item.reason?.message === "REPLICA_DELETE_FORBIDDEN") ?? errors[0]
+        ).reason;
+    }
+    return { deleted };
+  }
   async downloadFile(name: string): Promise<Uint8Array> {
     const content = await this.client.getFileContents(this.path(name));
     if (content instanceof ArrayBuffer) return new Uint8Array(content);
@@ -104,11 +156,37 @@ class WebDavSyncProvider implements SyncProvider {
   }
 
   fileExists(name: string) {
-    return this.client.exists(this.path(name));
+    return this.stat(this.path(name)).then(
+      entry => entry.type === "file",
+      (error: unknown) => {
+        if (error && typeof error === "object" && Reflect.get(error, "status") === 404)
+          return false;
+        throw error;
+      }
+    );
   }
 
   async listFiles(prefix = ""): Promise<RemoteFileInfo[]> {
-    const queue = [this.path(prefix)];
+    const base = this.path(prefix).replace(/\/+$/, "") + "/";
+    // 不带末尾斜杠的前缀也可能是宿主用于查重的完整对象名。
+    if (prefix && !prefix.endsWith("/")) {
+      try {
+        const item = await this.stat(this.path(prefix));
+        if (item.type === "file")
+          return [
+            {
+              name: item.basename,
+              path: prefix,
+              size: Number(item.size || 0),
+              lastModified: item.lastmod ? new Date(item.lastmod).getTime() : undefined,
+            },
+          ];
+      } catch (error) {
+        if (error && typeof error === "object" && Reflect.get(error, "status") === 404) return [];
+        throw error;
+      }
+    }
+    const queue = [base];
     const visited = new Set<string>();
     const files: RemoteFileInfo[] = [];
     while (queue.length) {
@@ -118,6 +196,11 @@ class WebDavSyncProvider implements SyncProvider {
       try {
         const contents = await this.client.getDirectoryContents(current);
         for (const item of contents) {
+          if (
+            !item.filename.startsWith(base) ||
+            item.filename.split("/").some(part => part === "." || part === "..")
+          )
+            continue;
           if (item.type === "directory") {
             queue.push(item.filename);
           } else if (item.type === "file") {
@@ -149,6 +232,6 @@ class WebDavSyncProvider implements SyncProvider {
   }
 }
 
-export function createWebDavSyncProvider(config: JsonValue): SyncProvider {
+export function createWebDavSyncProvider(config: JsonValue) {
   return new WebDavSyncProvider(parse(config));
 }

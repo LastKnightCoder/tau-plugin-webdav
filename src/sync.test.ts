@@ -1,10 +1,9 @@
 import { createServer, type Server } from "node:http";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { bindWebDavTransport, createWebDavSyncProvider } from "./sync";
-import type { SyncProvider } from "@tau/plugins/sync";
 
 let server: Server;
-let provider: SyncProvider;
+let provider: ReturnType<typeof createWebDavSyncProvider>;
 let transport: ReturnType<typeof bindWebDavTransport>;
 const fetch = vi.fn(globalThis.fetch);
 const objects = new Map<string, Buffer>();
@@ -40,6 +39,11 @@ beforeEach(async () => {
     if (req.method === "MKCOL") {
       directories.add(pathname);
       return end(201);
+    }
+    if (req.method === "DELETE") {
+      if (pathname.endsWith("/denied")) return end(403);
+      if (pathname.endsWith("/unsupported")) return end(405);
+      return end(objects.delete(pathname) ? 204 : 404);
     }
     if (req.method === "PUT") {
       if (!directories.has(pathname.split("/").slice(0, -1).join("/"))) return end(409);
@@ -111,6 +115,9 @@ it("递归列举返回相对路径，缺失目录为空", async () => {
     ["a.bin", 1],
     ["nested/b.bin", 2],
   ]);
+  expect(await provider.listFiles("nested/b.bin")).toMatchObject([
+    { path: "nested/b.bin", size: 2 },
+  ]);
   expect(await provider.listFiles("missing")).toEqual([]);
   expect(await provider.fileExists("missing")).toBe(false);
 });
@@ -144,5 +151,31 @@ it("连续分块写入后不保留 MKCOL 和 PUT 的未消费响应", async () =
   for (const item of writes) {
     const response = (await item.result.value) as Response;
     if (response.body) expect(response.bodyUsed).toBe(true);
+  }
+});
+
+it("整批路径验证在首个删除前完成，不能越界或超过 256 项", async () => {
+  for (const name of ["../x", "a/./b", "/x", "x/", "a//b", "a\\b", "%2e%2e/x", "x\0"]) {
+    await expect(provider.deleteObjects(["safe", name])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  }
+  await expect(
+    provider.deleteObjects(Array.from({ length: 257 }, (_, i) => String(i)))
+  ).rejects.toThrow("REPLICA_DELETE_INVALID");
+  expect(requests).toEqual([]);
+});
+
+it("删除指定文件和缺失文件，保留同目录其他文件，权限不足时拒绝回执", async () => {
+  await provider.uploadFile("folder/a", new Uint8Array([1]));
+  await provider.uploadFile("folder/b", new Uint8Array([2]));
+  expect(await provider.deleteObjects(["folder/a", "missing"])).toEqual({
+    deleted: ["folder/a", "missing"],
+  });
+  expect(await provider.fileExists("folder/a")).toBe(false);
+  expect(await provider.downloadFile("folder/b")).toEqual(new Uint8Array([2]));
+  await expect(provider.deleteObjects(["folder"])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  for (const name of ["denied", "unsupported"]) {
+    await provider.uploadFile(name, new Uint8Array([3]));
+    await expect(provider.deleteObjects([name])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+    expect(await provider.fileExists(name)).toBe(true);
   }
 });

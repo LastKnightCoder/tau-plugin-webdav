@@ -4,7 +4,7 @@
 
 ## 注册与职责
 
-在activate(context)中调用context.sync.register({ id: context.pluginId, name, create })。一个插件注册一个提供方，create(config)根据本次任务的JSON配置返回下列五个方法；停用或激活失败时注册自动回收。create在真正发起任务时调用，打开配置页不会连接存储服务。
+在activate(context)中调用context.sync.register({ id: context.pluginId, name, create })。一个插件注册一个提供方，create(config)根据本次任务的JSON配置返回下列方法；停用或激活失败时注册自动回收。create在真正发起任务时调用，打开配置页不会连接存储服务。
 
 | 方法                            | 返回值                    | 用途                                                 |
 | ------------------------------- | ------------------------- | ---------------------------------------------------- |
@@ -13,6 +13,7 @@
 | fileExists(name)                | Promise<boolean>          | 检查对象是否存在                                     |
 | listFiles(prefix?)              | Promise<RemoteFileInfo[]> | 内部完成分页，返回相对路径、名称、大小及可选修改时间 |
 | createFileIfAbsent(name, bytes) | Promise<boolean>          | 按远端原子条件创建对象                               |
+| deleteObjects(names) | Promise<{ deleted: readonly string[] }> | 最多 256 个相对路径。对象缺失视为成功，拒绝删除时抛出 `REPLICA_DELETE_FORBIDDEN` |
 
 SyncProvider、SyncProviderDefinition和RemoteFileInfo类型从@tau/plugins/sync导入。该模块仅提供纯契约与声明辅助函数，不是Node执行入口。
 
