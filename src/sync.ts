@@ -24,13 +24,18 @@ interface Config {
   pathPrefix: string;
 }
 
+// WebDAV 的 fetch 补丁是插件级的，用每个客户端自带的 signal 区分并发会话。
+const sessionFetches = new WeakMap<AbortSignal, typeof globalThis.fetch>();
+
 // SDK随插件独立打包，此扩展只作用于本插件的客户端实例。
 export function bindWebDavTransport(fetch: typeof globalThis.fetch) {
   const patcher = getPatcher();
   let activeFetch: typeof fetch | undefined = fetch;
   patcher.patch("fetch", async (input, init) => {
     if (!activeFetch) throw new Error("WebDAV插件已停用");
-    const response = await activeFetch(input as RequestInfo, init as RequestInit);
+    const signal = (init as RequestInit | undefined)?.signal;
+    const execute = (signal && sessionFetches.get(signal)) || activeFetch;
+    const response = await execute(input as RequestInfo, init as RequestInit);
     const method = String((init as RequestInit | undefined)?.method ?? "GET").toUpperCase();
     if (method === "DELETE" && response.status === 207) {
       await response.body?.cancel().catch(() => undefined);
@@ -67,7 +72,10 @@ class WebDavSyncProvider implements SyncProvider {
   private readonly client: WebDAVClient;
   private readonly prefix: string;
 
-  constructor(config: Config) {
+  private readonly signal = new AbortController().signal;
+
+  constructor(config: Config, sessionFetch?: typeof globalThis.fetch) {
+    if (sessionFetch) sessionFetches.set(this.signal, sessionFetch);
     this.client = createClient(config.url, {
       username: config.username,
       password: config.password,
@@ -86,12 +94,23 @@ class WebDavSyncProvider implements SyncProvider {
     const directory = remotePath.split("/").slice(0, -1).join("/") || "/";
     if (directory !== "/") {
       try {
-        await this.client.createDirectory(directory, { recursive: true });
+        // SDK 的递归建目录会丢失内部 stat 的 signal。
+        let path = "";
+        for (const segment of directory.split("/").filter(Boolean)) {
+          path += "/" + segment;
+          try {
+            if ((await this.stat(path)).type !== "directory") break;
+          } catch (error) {
+            if (!(error && typeof error === "object" && Reflect.get(error, "status") === 404)) throw error;
+            await this.client.createDirectory(path, { signal: this.signal });
+          }
+        }
       } catch {
         // 保留原上传行为：目录创建失败后仍由PUT确认是否可写。
       }
     }
     return this.client.putFileContents(remotePath, new Uint8Array(content).buffer, {
+      signal: this.signal,
       contentLength: content.byteLength,
       overwrite: !createOnly,
       ...(createOnly ? { headers: { "If-None-Match": "*" } } : {}),
@@ -115,7 +134,7 @@ class WebDavSyncProvider implements SyncProvider {
   }
 
   private async stat(path: string) {
-    const result = await this.client.stat(path);
+    const result = await this.client.stat(path, { signal: this.signal });
     return "data" in result ? result.data : result;
   }
   private async remove(name: string) {
@@ -124,7 +143,7 @@ class WebDavSyncProvider implements SyncProvider {
       // WebDAV DELETE 对集合会递归生效，只允许目标为文件。
       const entry = await this.stat(path);
       if (entry.type !== "file") throw new Error("REPLICA_DELETE_INVALID");
-      await this.client.deleteFile(path);
+      await this.client.deleteFile(path, { signal: this.signal });
     } catch (error) {
       const status = error && typeof error === "object" ? Reflect.get(error, "status") : undefined;
       if (status === 404) return;
@@ -147,7 +166,7 @@ class WebDavSyncProvider implements SyncProvider {
     return { deleted };
   }
   async downloadFile(name: string): Promise<Uint8Array> {
-    const content = await this.client.getFileContents(this.path(name));
+    const content = await this.client.getFileContents(this.path(name), { signal: this.signal });
     if (content instanceof ArrayBuffer) return new Uint8Array(content);
     if (ArrayBuffer.isView(content))
       return new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
@@ -194,7 +213,7 @@ class WebDavSyncProvider implements SyncProvider {
       if (visited.has(current)) continue;
       visited.add(current);
       try {
-        const contents = await this.client.getDirectoryContents(current);
+        const contents = await this.client.getDirectoryContents(current, { signal: this.signal });
         for (const item of contents) {
           if (
             !item.filename.startsWith(base) ||
@@ -232,6 +251,6 @@ class WebDavSyncProvider implements SyncProvider {
   }
 }
 
-export function createWebDavSyncProvider(config: JsonValue) {
-  return new WebDavSyncProvider(parse(config));
+export function createWebDavSyncProvider(config: JsonValue, sessionFetch?: typeof globalThis.fetch) {
+  return new WebDavSyncProvider(parse(config), sessionFetch);
 }

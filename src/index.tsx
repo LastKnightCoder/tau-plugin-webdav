@@ -13,14 +13,17 @@ export default definePlugin({
     activate(context) {
       context.register(bindWebDavTransport(context.fetch));
       context.sync.register({
+        ...{ background: "scoped-fetch-v1" as const },
         id: context.pluginId,
         name: "WebDAV",
-        create: config => createWebDavSyncProvider(config),
+        create: (config, sessionFetch = context.fetch) => createWebDavSyncProvider(config, sessionFetch),
       });
       context.upload.register({
+        ...{ background: "scoped-fetch-v1" as const },
         id: context.pluginId,
         name: "WebDAV",
-        upload: (file, config, signal) => uploadWebDav(context.fetch, file, config, signal),
+        upload: (file, config, signal, uploadFetch = context.fetch) =>
+          uploadWebDav(uploadFetch, file, config, signal),
       });
       context.settings.register({
         id: "upload",

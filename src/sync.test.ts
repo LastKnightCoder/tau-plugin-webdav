@@ -179,3 +179,21 @@ it("删除指定文件和缺失文件，保留同目录其他文件，权限不�
     expect(await provider.fileExists(name)).toBe(true);
   }
 });
+
+it("归属到期后不再通过共享上传通道补发 PUT", async () => {
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("测试服务未启动");
+  const controller = new AbortController();
+  const scoped = createWebDavSyncProvider({
+    url: `http://127.0.0.1:${address.port}/dav`, username: "user", password: "secret",
+  }, async (input, init) => {
+    controller.signal.throwIfAborted();
+    const response = await fetch(input, init);
+    if (init?.method === "MKCOL") controller.abort();
+    return response;
+  });
+  expect(await scoped.createFileIfAbsent("nested/object", new Uint8Array([1]))).toBe(false);
+  expect(directories.has("/dav/nested")).toBe(true);
+  expect(requests.some(item => item.method === "PUT")).toBe(false);
+  expect(await provider.uploadFile("independent", new Uint8Array([2]))).toBe(true);
+});
