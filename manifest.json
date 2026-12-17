@@ -17,7 +17,7 @@
       "keywords": ["WebDAV", "Nutstore", "NAS", "backup"]
     }
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "targets": {
     "desktop": {
       "minAppVersion": "0.77.0"
