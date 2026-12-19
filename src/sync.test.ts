@@ -10,12 +10,16 @@ const objects = new Map<string, Buffer>();
 const directories = new Set<string>();
 const requests: { method: string; path: string; conditional: boolean }[] = [];
 let denied = false;
+let concurrentDirectory: string | undefined;
+let unavailable: { method: string; status: number; retryAfter: string; date?: string } | undefined;
 beforeEach(async () => {
   objects.clear();
   directories.clear();
   directories.add("/dav");
   requests.length = 0;
   denied = false;
+  concurrentDirectory = undefined;
+  unavailable = undefined;
   fetch.mockClear();
   server = createServer(async (req, res) => {
     const pathname = decodeURIComponent(new URL(req.url!, "http://localhost").pathname).replace(
@@ -36,7 +40,15 @@ beforeEach(async () => {
       req.headers.authorization !== "Basic " + Buffer.from("user:secret").toString("base64")
     )
       return end(401);
+    if (unavailable && req.method === unavailable.method) {
+      if (unavailable.date) res.setHeader("Date", unavailable.date);
+      res.setHeader("Retry-After", unavailable.retryAfter);
+      return end(unavailable.status);
+    }
     if (req.method === "MKCOL") {
+      if (!directories.has(pathname.split("/").slice(0, -1).join("/"))) return end(409);
+      if (pathname === concurrentDirectory) directories.add(pathname);
+      if (directories.has(pathname)) return end(405);
       directories.add(pathname);
       return end(201);
     }
@@ -129,7 +141,7 @@ it("停用释放宿主传输，再次启用使用新绑定", async () => {
   expect(await provider.uploadFile("data", new Uint8Array([1]))).toBe(true);
 });
 
-it("认证失败不变成空列表或不存在，上传失败正确返回false", async () => {
+it("认证失败不变成空列表、文件不存在或条件创建冲突", async () => {
   denied = true;
   await expect(provider.listFiles()).rejects.toMatchObject({ status: 401 });
   await expect(provider.fileExists("data")).rejects.toMatchObject({
@@ -138,7 +150,87 @@ it("认证失败不变成空列表或不存在，上传失败正确返回false",
   await expect(provider.downloadFile("data")).rejects.toMatchObject({
     status: 401,
   });
-  expect(await provider.uploadFile("data", new Uint8Array([1]))).toBe(false);
+  await expect(provider.uploadFile("data", new Uint8Array([1]))).rejects.toMatchObject({
+    status: 401,
+    message: "REPLICA_HTTP_401",
+  });
+});
+
+it("并发分片共享目录准备，远端删目录后可按原条件恢复写入", async () => {
+  const write = (name: string) => provider.createFileIfAbsent("parts/" + name, new Uint8Array([1]));
+  await expect(Promise.all([write("a"), write("b")])).resolves.toEqual([true, true]);
+  const paths = requests.filter(entry => entry.method === "PROPFIND").map(entry => entry.path);
+  expect(paths).toContain("/dav/笔记 folder/parts");
+  expect(new Set(paths).size).toBe(paths.length);
+  requests.length = 0;
+  expect(await write("c")).toBe(true);
+  expect(requests.every(entry => entry.method === "PUT" && entry.conditional)).toBe(true);
+  directories.delete("/dav/笔记 folder/parts");
+  expect(await write("d")).toBe(true);
+  expect(requests.filter(entry => entry.method === "PUT").every(entry => entry.conditional)).toBe(
+    true
+  );
+  expect(await provider.fileExists("parts/d")).toBe(true);
+});
+
+it("其他设备抢先建好父目录时继续创建子目录，父目录随后消失也能修复", async () => {
+  concurrentDirectory = "/dav/笔记 folder";
+  const write = (name: string) => provider.createFileIfAbsent(name, new Uint8Array([3]));
+  expect(await write("parts/first")).toBe(true);
+  concurrentDirectory = undefined;
+  directories.delete("/dav/笔记 folder");
+  expect(await write("other/next")).toBe(true);
+  expect(await provider.downloadFile("other/next")).toEqual(new Uint8Array([3]));
+  expect(requests.filter(item => item.method === "PUT").every(item => item.conditional)).toBe(true);
+});
+
+it("父目录存在时不重复提交 409 的条件写入，也不将同名文件当作目录", async () => {
+  await provider.uploadFile("parts/first", new Uint8Array([1]));
+  requests.length = 0;
+  unavailable = { method: "PUT", status: 409, retryAfter: "" };
+  await expect(provider.createFileIfAbsent("parts/first", new Uint8Array([2]))).rejects.toThrow(
+    "REPLICA_HTTP_409"
+  );
+  expect(requests.filter(item => item.method === "PUT")).toHaveLength(1);
+  unavailable = undefined;
+  await expect(
+    provider.createFileIfAbsent("parts/first/child", new Uint8Array([4]))
+  ).rejects.toThrow("REPLICA_HTTP_409");
+  expect(await provider.downloadFile("parts/first")).toEqual(new Uint8Array([1]));
+});
+
+it("目录限流后不会补发写请求，重试可恢复并保留上传失败的等待时间", async () => {
+  const upload = () => provider.createFileIfAbsent("parts/a", new Uint8Array([1]));
+  unavailable = { method: "PROPFIND", status: 429, retryAfter: "180" };
+  await expect(upload()).rejects.toMatchObject({
+    status: 429,
+    message: "REPLICA_HTTP_429: Retry-After=180",
+  });
+  expect(requests.some(entry => entry.method === "PUT")).toBe(false);
+  const now = Date.UTC(2026, 11, 19);
+  unavailable = {
+    method: "PUT",
+    status: 503,
+    date: new Date(now).toUTCString(),
+    retryAfter: new Date(now + 420000).toUTCString(),
+  };
+  await expect(upload()).rejects.toMatchObject({
+    status: 503,
+    message: "REPLICA_HTTP_503: Retry-After=420",
+  });
+  unavailable = { method: "PROPFIND", status: 503, retryAfter: "invalid" };
+  await expect(provider.listFiles()).rejects.toThrow(/^REPLICA_HTTP_503$/);
+  unavailable = undefined;
+  expect(await upload()).toBe(true);
+});
+
+it("建目录时空间不足不会被后续写入的路径错误掩盖，普通写入保留 412", async () => {
+  const upload = () => provider.uploadFile("parts/b", new Uint8Array([2]));
+  unavailable = { method: "MKCOL", status: 507, retryAfter: "" };
+  await expect(upload()).rejects.toThrow(/^REPLICA_HTTP_507$/);
+  expect(requests.some(entry => entry.method === "PUT")).toBe(false);
+  unavailable = { method: "PUT", status: 412, retryAfter: "" };
+  await expect(upload()).rejects.toThrow(/^REPLICA_HTTP_412$/);
 });
 
 it("连续分块写入后不保留 MKCOL 和 PUT 的未消费响应", async () => {
@@ -184,14 +276,19 @@ it("归属到期后不再通过共享上传通道补发 PUT", async () => {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("测试服务未启动");
   const controller = new AbortController();
-  const scoped = createWebDavSyncProvider({
-    url: `http://127.0.0.1:${address.port}/dav`, username: "user", password: "secret",
-  }, async (input, init) => {
-    controller.signal.throwIfAborted();
-    const response = await fetch(input, init);
-    if (init?.method === "MKCOL") controller.abort();
-    return response;
-  });
+  const scoped = createWebDavSyncProvider(
+    {
+      url: `http://127.0.0.1:${address.port}/dav`,
+      username: "user",
+      password: "secret",
+    },
+    async (input, init) => {
+      controller.signal.throwIfAborted();
+      const response = await fetch(input, init);
+      if (init?.method === "MKCOL") controller.abort();
+      return response;
+    }
+  );
   expect(await scoped.createFileIfAbsent("nested/object", new Uint8Array([1]))).toBe(false);
   expect(directories.has("/dav/nested")).toBe(true);
   expect(requests.some(item => item.method === "PUT")).toBe(false);

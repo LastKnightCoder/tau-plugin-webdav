@@ -27,6 +27,29 @@ interface Config {
 // WebDAV 的 fetch 补丁是插件级的，用每个客户端自带的 signal 区分并发会话。
 const sessionFetches = new WeakMap<AbortSignal, typeof globalThis.fetch>();
 
+function httpError(status: number, headers?: Headers) {
+  const value = headers?.get("Retry-After")?.trim();
+  let seconds = 0;
+  if (value && (status === 429 || status === 503)) {
+    if (/^\d+$/.test(value)) seconds = Number(value);
+    else if (/GMT$/i.test(value)) {
+      // 服务器与手机时钟可能不一致，优先用同一响应的服务端时间。
+      const serverDate = Date.parse(headers?.get("Date") ?? "");
+      const now = Number.isFinite(serverDate) ? serverDate : Date.now();
+      seconds = Math.ceil((Date.parse(value) - now) / 1000);
+    }
+  }
+  // 跨进程只传状态码和有效等待时间，避免带出响应正文和地址。
+  const hint = Number.isSafeInteger(seconds) && seconds > 0 ? `: Retry-After=${seconds}` : "";
+  return Object.assign(new Error(`REPLICA_HTTP_${status}${hint}`), { status });
+}
+
+function statusOf(error: unknown) {
+  if (error && typeof error === "object" && "status" in error && typeof error.status === "number")
+    return error.status;
+  return undefined;
+}
+
 // SDK随插件独立打包，此扩展只作用于本插件的客户端实例。
 export function bindWebDavTransport(fetch: typeof globalThis.fetch) {
   const patcher = getPatcher();
@@ -43,6 +66,16 @@ export function bindWebDavTransport(fetch: typeof globalThis.fetch) {
     }
     if (response.status >= 400 || ["PUT", "MKCOL", "DELETE"].includes(method))
       await response.body?.cancel().catch(() => undefined);
+    if (response.status >= 400) {
+      // 只有条件创建冲突才由 SDK 转为 false，交给宿主回读比对。
+      if (
+        response.status === 412 &&
+        method === "PUT" &&
+        new Headers((init as RequestInit).headers).get("If-None-Match") === "*"
+      )
+        return response;
+      throw httpError(response.status, response.headers);
+    }
     return response;
   });
   return {
@@ -71,6 +104,7 @@ function parse(value: JsonValue): Config {
 class WebDavSyncProvider implements SyncProvider {
   private readonly client: WebDAVClient;
   private readonly prefix: string;
+  private readonly directories = new Map<string, Promise<void>>();
 
   private readonly signal = new AbortController().signal;
 
@@ -89,48 +123,90 @@ class WebDavSyncProvider implements SyncProvider {
     );
   }
 
+  private async directoryExists(path: string) {
+    try {
+      if ((await this.stat(path)).type !== "directory") throw httpError(409);
+      return true;
+    } catch (error) {
+      if (statusOf(error) === 404) return false;
+      throw error;
+    }
+  }
+
+  private async prepareDirectory(path: string) {
+    if (await this.directoryExists(path)) return;
+    try {
+      await this.client.createDirectory(path, { signal: this.signal });
+    } catch (error) {
+      // 查询和创建之间另一台设备可能已建好目录，仍须确认同名对象的类型。
+      const status = statusOf(error);
+      if ((status === 405 || status === 409) && (await this.directoryExists(path))) return;
+      throw error;
+    }
+  }
+
+  private ensureDirectory(path: string) {
+    const existing = this.directories.get(path);
+    if (existing) return existing;
+    const task = this.prepareDirectory(path).catch(error => {
+      if (this.directories.get(path) === task) this.directories.delete(path);
+      throw error;
+    });
+    if (this.directories.size >= 512) {
+      const oldest = this.directories.keys().next().value;
+      if (oldest !== undefined) this.directories.delete(oldest);
+    }
+    this.directories.set(path, task);
+    return task;
+  }
+
   private async put(name: string, content: Uint8Array, createOnly: boolean) {
     const remotePath = this.path(name);
-    const directory = remotePath.split("/").slice(0, -1).join("/") || "/";
-    if (directory !== "/") {
+    const directory = remotePath.slice(0, remotePath.lastIndexOf("/"));
+    const segments = directory.split("/").filter(Boolean);
+    const bytes = new Uint8Array(content).buffer;
+    for (let attempt = 0; ; attempt++) {
+      let parent = "";
       try {
-        // SDK 的递归建目录会丢失内部 stat 的 signal。
-        let path = "";
-        for (const segment of directory.split("/").filter(Boolean)) {
-          path += "/" + segment;
+        for (const segment of segments) {
+          const path = parent + "/" + segment;
           try {
-            if ((await this.stat(path)).type !== "directory") break;
+            await this.ensureDirectory(path);
           } catch (error) {
-            if (!(error && typeof error === "object" && Reflect.get(error, "status") === 404)) throw error;
-            await this.client.createDirectory(path, { signal: this.signal });
+            // 部分服务允许 PUT 却不支持目录查询或创建。
+            const status = statusOf(error);
+            if (status === 403 || status === 405 || status === 501) break;
+            throw error;
           }
+          parent = path;
         }
-      } catch {
-        // 保留原上传行为：目录创建失败后仍由PUT确认是否可写。
+        parent = directory;
+        return await this.client.putFileContents(remotePath, bytes, {
+          signal: this.signal,
+          contentLength: content.byteLength,
+          overwrite: !createOnly,
+          ...(createOnly ? { headers: { "If-None-Match": "*" } } : {}),
+        });
+      } catch (error) {
+        const status = statusOf(error);
+        if (!status) return false;
+        if (attempt || !parent || (status !== 404 && status !== 409)) throw error;
+        // 只在确认父目录已丢失时补建并按原条件重试一次。
+        if (await this.directoryExists(parent)) throw error;
+        for (const path of this.directories.keys()) {
+          if (path === parent || parent.startsWith(path + "/") || path.startsWith(parent + "/"))
+            this.directories.delete(path);
+        }
       }
     }
-    return this.client.putFileContents(remotePath, new Uint8Array(content).buffer, {
-      signal: this.signal,
-      contentLength: content.byteLength,
-      overwrite: !createOnly,
-      ...(createOnly ? { headers: { "If-None-Match": "*" } } : {}),
-    });
   }
 
-  async uploadFile(name: string, content: Uint8Array) {
-    try {
-      return await this.put(name, content, false);
-    } catch {
-      return false;
-    }
+  uploadFile(name: string, content: Uint8Array) {
+    return this.put(name, content, false);
   }
 
-  async createFileIfAbsent(name: string, content: Uint8Array) {
-    try {
-      return await this.put(name, content, true);
-    } catch {
-      return false;
-    }
+  createFileIfAbsent(name: string, content: Uint8Array) {
+    return this.put(name, content, true);
   }
 
   private async stat(path: string) {
@@ -145,7 +221,7 @@ class WebDavSyncProvider implements SyncProvider {
       if (entry.type !== "file") throw new Error("REPLICA_DELETE_INVALID");
       await this.client.deleteFile(path, { signal: this.signal });
     } catch (error) {
-      const status = error && typeof error === "object" ? Reflect.get(error, "status") : undefined;
+      const status = statusOf(error);
       if (status === 404) return;
       if (status === 403 || status === 405) throw new Error("REPLICA_DELETE_FORBIDDEN");
       throw error;
@@ -178,8 +254,7 @@ class WebDavSyncProvider implements SyncProvider {
     return this.stat(this.path(name)).then(
       entry => entry.type === "file",
       (error: unknown) => {
-        if (error && typeof error === "object" && Reflect.get(error, "status") === 404)
-          return false;
+        if (statusOf(error) === 404) return false;
         throw error;
       }
     );
@@ -201,7 +276,7 @@ class WebDavSyncProvider implements SyncProvider {
             },
           ];
       } catch (error) {
-        if (error && typeof error === "object" && Reflect.get(error, "status") === 404) return [];
+        if (statusOf(error) === 404) return [];
         throw error;
       }
     }
@@ -237,13 +312,7 @@ class WebDavSyncProvider implements SyncProvider {
           }
         }
       } catch (error) {
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          "status" in error &&
-          error.status === 404
-        )
-          continue;
+        if (statusOf(error) === 404) continue;
         throw error;
       }
     }
@@ -251,6 +320,9 @@ class WebDavSyncProvider implements SyncProvider {
   }
 }
 
-export function createWebDavSyncProvider(config: JsonValue, sessionFetch?: typeof globalThis.fetch) {
+export function createWebDavSyncProvider(
+  config: JsonValue,
+  sessionFetch?: typeof globalThis.fetch
+) {
   return new WebDavSyncProvider(parse(config), sessionFetch);
 }
