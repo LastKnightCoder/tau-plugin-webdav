@@ -10,6 +10,7 @@ const objects = new Map<string, Buffer>();
 const directories = new Set<string>();
 const requests: { method: string; path: string; conditional: boolean }[] = [];
 let denied = false;
+let conflictOnMissingAncestor = false;
 let concurrentDirectory: string | undefined;
 let unavailable: { method: string; status: number; retryAfter: string; date?: string } | undefined;
 beforeEach(async () => {
@@ -18,6 +19,7 @@ beforeEach(async () => {
   directories.add("/dav");
   requests.length = 0;
   denied = false;
+  conflictOnMissingAncestor = false;
   concurrentDirectory = undefined;
   unavailable = undefined;
   fetch.mockClear();
@@ -66,6 +68,11 @@ beforeEach(async () => {
       return end(201);
     }
     if (req.method === "PROPFIND") {
+      if (
+        conflictOnMissingAncestor &&
+        !directories.has(pathname.slice(0, pathname.lastIndexOf("/")))
+      )
+        return end(409);
       if (!objects.has(pathname) && !directories.has(pathname)) return end(404);
       const children =
         req.headers.depth === "0"
@@ -199,12 +206,43 @@ it("父目录存在时不重复提交 409 的条件写入，也不将同名文�
   expect(await provider.downloadFile("parts/first")).toEqual(new Uint8Array([1]));
 });
 
+it.each(["直接写入", "先查文件", "先列目录"])(
+  "上级目录丢失且下级查询返回 409 时可逐级恢复（%s）",
+  async mode => {
+    const write = () => provider.createFileIfAbsent("parts/day/item", new Uint8Array([5]));
+    expect(await write()).toBe(true);
+    objects.clear();
+    directories.clear();
+    directories.add("/dav");
+    conflictOnMissingAncestor = true;
+    if (mode === "先查文件") expect(await provider.fileExists("parts/day/item")).toBe(false);
+    if (mode === "先列目录") expect(await provider.listFiles("parts/day/")).toEqual([]);
+    expect(await write()).toBe(true);
+    expect(await provider.downloadFile("parts/day/item")).toEqual(new Uint8Array([5]));
+    expect(await write()).toBe(false);
+  }
+);
+
+it("不支持查询目录时保留原写入冲突，不额外重放 PUT", async () => {
+  unavailable = { method: "PROPFIND", status: 405, retryAfter: "" };
+  await expect(
+    provider.createFileIfAbsent("parts/item", new Uint8Array([5]))
+  ).rejects.toMatchObject({ status: 409 });
+  expect(requests.filter(entry => entry.method === "PUT")).toHaveLength(1);
+});
+
+it("服务直接拒绝查询时不能将 409 当成空目录或文件不存在", async () => {
+  unavailable = { method: "PROPFIND", status: 409, retryAfter: "" };
+  await expect(provider.fileExists("parts/day/item")).rejects.toMatchObject({ status: 409 });
+  await expect(provider.listFiles("parts/day/")).rejects.toMatchObject({ status: 409 });
+});
+
 it("目录限流后不会补发写请求，重试可恢复并保留上传失败的等待时间", async () => {
   const upload = () => provider.createFileIfAbsent("parts/a", new Uint8Array([1]));
   unavailable = { method: "PROPFIND", status: 429, retryAfter: "180" };
   await expect(upload()).rejects.toMatchObject({
     status: 429,
-    message: "REPLICA_HTTP_429: Retry-After=180",
+    message: "REPLICA_HTTP_429: Invalid response: Retry-After=180",
   });
   expect(requests.some(entry => entry.method === "PUT")).toBe(false);
   const now = Date.UTC(2026, 11, 19);
@@ -216,10 +254,10 @@ it("目录限流后不会补发写请求，重试可恢复并保留上传失败�
   };
   await expect(upload()).rejects.toMatchObject({
     status: 503,
-    message: "REPLICA_HTTP_503: Retry-After=420",
+    message: "REPLICA_HTTP_503: Invalid response: Retry-After=420",
   });
   unavailable = { method: "PROPFIND", status: 503, retryAfter: "invalid" };
-  await expect(provider.listFiles()).rejects.toThrow(/^REPLICA_HTTP_503$/);
+  await expect(provider.listFiles()).rejects.toThrow(/^REPLICA_HTTP_503: Invalid response$/);
   unavailable = undefined;
   expect(await upload()).toBe(true);
 });

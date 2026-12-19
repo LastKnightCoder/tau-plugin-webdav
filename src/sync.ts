@@ -41,7 +41,14 @@ function httpError(status: number, headers?: Headers) {
   }
   // 跨进程只传状态码和有效等待时间，避免带出响应正文和地址。
   const hint = Number.isSafeInteger(seconds) && seconds > 0 ? `: Retry-After=${seconds}` : "";
-  return Object.assign(new Error(`REPLICA_HTTP_${status}${hint}`), { status });
+  // 旧宿主用 WebDAV SDK 的 Invalid response 前缀识别不应快速重放的请求。
+  const reason = status === 429 || status === 503 ? ": Invalid response" : "";
+  return Object.assign(new Error(`REPLICA_HTTP_${status}${reason}${hint}`), { status });
+}
+
+function parentPath(path: string) {
+  const normalized = path.replace(/\/+$/, "");
+  return normalized.slice(0, normalized.lastIndexOf("/"));
 }
 
 function statusOf(error: unknown) {
@@ -133,6 +140,31 @@ class WebDavSyncProvider implements SyncProvider {
     }
   }
 
+  private async missingAncestor(parent: string) {
+    // 有的服务只对第一层缺失目录返回 404，更深层统一返回 409。
+    while (parent) {
+      try {
+        if (await this.directoryExists(parent)) return false;
+        for (const path of this.directories.keys()) {
+          if (path === parent || path.startsWith(parent + "/")) this.directories.delete(path);
+        }
+        return true;
+      } catch (error) {
+        this.directories.delete(parent);
+        const status = statusOf(error);
+        if (status === 403 || status === 405 || status === 501) return false;
+        if (status !== 409) throw error;
+        parent = parentPath(parent);
+      }
+    }
+    return false;
+  }
+
+  private async missingObject(path: string, error: unknown) {
+    const status = statusOf(error);
+    return status === 404 || (status === 409 && (await this.missingAncestor(parentPath(path))));
+  }
+
   private async prepareDirectory(path: string) {
     if (await this.directoryExists(path)) return;
     try {
@@ -162,7 +194,7 @@ class WebDavSyncProvider implements SyncProvider {
 
   private async put(name: string, content: Uint8Array, createOnly: boolean) {
     const remotePath = this.path(name);
-    const directory = remotePath.slice(0, remotePath.lastIndexOf("/"));
+    const directory = parentPath(remotePath);
     const segments = directory.split("/").filter(Boolean);
     const bytes = new Uint8Array(content).buffer;
     for (let attempt = 0; ; attempt++) {
@@ -192,11 +224,7 @@ class WebDavSyncProvider implements SyncProvider {
         if (!status) return false;
         if (attempt || !parent || (status !== 404 && status !== 409)) throw error;
         // 只在确认父目录已丢失时补建并按原条件重试一次。
-        if (await this.directoryExists(parent)) throw error;
-        for (const path of this.directories.keys()) {
-          if (path === parent || parent.startsWith(path + "/") || path.startsWith(parent + "/"))
-            this.directories.delete(path);
-        }
+        if (!(await this.missingAncestor(parent))) throw error;
       }
     }
   }
@@ -250,14 +278,14 @@ class WebDavSyncProvider implements SyncProvider {
     throw new Error("WebDAV返回了不支持的文件内容");
   }
 
-  fileExists(name: string) {
-    return this.stat(this.path(name)).then(
-      entry => entry.type === "file",
-      (error: unknown) => {
-        if (statusOf(error) === 404) return false;
-        throw error;
-      }
-    );
+  async fileExists(name: string) {
+    const path = this.path(name);
+    try {
+      return (await this.stat(path)).type === "file";
+    } catch (error) {
+      if (await this.missingObject(path, error)) return false;
+      throw error;
+    }
   }
 
   async listFiles(prefix = ""): Promise<RemoteFileInfo[]> {
@@ -276,7 +304,7 @@ class WebDavSyncProvider implements SyncProvider {
             },
           ];
       } catch (error) {
-        if (statusOf(error) === 404) return [];
+        if (await this.missingObject(base, error)) return [];
         throw error;
       }
     }
@@ -312,7 +340,7 @@ class WebDavSyncProvider implements SyncProvider {
           }
         }
       } catch (error) {
-        if (statusOf(error) === 404) continue;
+        if (await this.missingObject(current, error)) continue;
         throw error;
       }
     }
